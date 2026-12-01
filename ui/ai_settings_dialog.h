@@ -41,6 +41,10 @@ class AISettingsDialog : public ConfirmationDialog {
 	LineEdit *endpoint_edit = nullptr;
 	CheckBox *custom_max_tokens_check = nullptr;
 	SpinBox *max_tokens_spin = nullptr;
+	// How long a request may wait for the server before it is given up on,
+	// and how many times a failed one is started again.
+	SpinBox *request_timeout_spin = nullptr;
+	SpinBox *request_retries_spin = nullptr;
 	OptionButton *thinking_option = nullptr;
 	CheckBox *custom_temperature_check = nullptr;
 	SpinBox *temperature_spin = nullptr;
@@ -79,6 +83,8 @@ class AISettingsDialog : public ConfirmationDialog {
 	Label *label_model = nullptr;
 	Label *label_endpoint = nullptr;
 	Label *label_max_tokens = nullptr;
+	Label *label_request_timeout = nullptr;
+	Label *label_request_retries = nullptr;
 	Label *label_thinking = nullptr;
 	Label *label_temperature = nullptr;
 	Label *label_language = nullptr;
