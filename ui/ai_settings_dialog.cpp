@@ -75,6 +75,10 @@ void AISettingsDialog::register_default_settings() {
 	ensure("api_endpoint", "");
 	ensure("max_tokens", UNSET_MAX_TOKENS);
 	ensure("temperature", AIProviderSetup::DEFAULT_TEMPERATURE);
+	// Network behaviour of every chat request; a model endpoint that is slow or
+	// rate-limited is the usual reason a reply never arrives.
+	ensure("request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC);
+	ensure("request_retries", DEFAULT_REQUEST_RETRIES);
 	ensure("language", LANGUAGE_IDS[0]);
 	// Folder of Markdown files that override the built-in prompts and
 	// knowledge (see AIKnowledge). Empty: use <editor config>/ai_assistant/knowledge.
@@ -133,6 +137,9 @@ void AISettingsDialog::_load_settings() {
 	temperature_spin->set_value(_setting("temperature", AIProviderSetup::DEFAULT_TEMPERATURE));
 	custom_max_tokens_check->set_pressed(AIProviderSetup::uses_custom_max_tokens());
 	thinking_choice = _setting("thinking", "");
+
+	request_timeout_spin->set_value(_setting("request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC));
+	request_retries_spin->set_value(_setting("request_retries", DEFAULT_REQUEST_RETRIES));
 
 	language_at_open = _setting("language", LANGUAGE_IDS[0]);
 	language_option->select(language_at_open == LANGUAGE_IDS[1] ? 1 : 0);
@@ -194,6 +201,8 @@ void AISettingsDialog::_on_confirmed() {
 	AISettings::set("thinking", thinking_choice);
 	AISettings::set("custom_temperature", custom_temperature_check->is_pressed());
 	AISettings::set("temperature", (float)temperature_spin->get_value());
+	AISettings::set("request_timeout_sec", (int)request_timeout_spin->get_value());
+	AISettings::set("request_retries", (int)request_retries_spin->get_value());
 
 	const int language_index = language_option->get_selected();
 	if (language_index >= 0 && language_index < LANGUAGE_COUNT) {
@@ -219,7 +228,9 @@ void AISettingsDialog::_on_confirmed() {
 	AISettings::set("speech_model", speech_model_edit->get_text().strip_edges());
 	AISettings::set("knowledge_dir", knowledge_dir_edit->get_text().strip_edges());
 	AISettings::set(AIModelSpecsUpdater::SETTING, auto_update_specs_check->is_pressed());
-	es->save();
+	// Saves the editor settings and the copy in user:// that survives an editor
+	// which cannot write its settings file.
+	AISettings::save();
 
 	// The panel re-reads everything it renders from the settings.
 	emit_signal(SNAME("language_changed"));
