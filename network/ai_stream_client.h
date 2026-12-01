@@ -2,7 +2,6 @@
 
 #include "../providers/ai_provider.h"
 #include "ai_proxy.h"
-#include "ai_retry.h"
 #include "ai_stream_protocol.h"
 
 #include "core/os/mutex.h"
@@ -19,6 +18,13 @@ public:
 		String body;
 		Ref<AIProvider> provider; // Parses the provider-specific event payloads.
 		AIProxyConfig proxy; // Set: connect through this HTTP proxy.
+		// How long the server may stay silent, both before the first byte and
+		// between two chunks. 0: the built-in default.
+		uint64_t timeout_ms = 0;
+		// How many times the request is started again after it failed. Only a
+		// request that produced no output at all is retried: repeating one that
+		// already streamed text would append the reply to itself.
+		int retries = 0;
 	};
 
 	enum Outcome {
@@ -75,12 +81,13 @@ private:
 	// Thinking the signature does not cover arrived (redacted, or in the text).
 	bool thinking_redacted = false;
 
-	struct Connection;
-
 	static void _thread_func(void *p_userdata);
-	static AIRetry::Attempt _connect_attempt(void *p_userdata);
-	AIRetry::Attempt _connect(Connection &r_connection);
 	void _run();
+	// One try at the request. Returns how it ended; r_had_output tells whether
+	// anything was already handed to the main thread, which makes a retry
+	// impossible. r_error is filled in for ERROR.
+	Outcome _attempt(bool &r_had_output, String &r_error);
+	void _reset_attempt_state();
 	bool _should_stop();
 	void _finish(Outcome p_outcome, const String &p_error = String());
 	void _push_pieces(const Vector<AIStreamPiece> &p_pieces);
