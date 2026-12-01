@@ -7,6 +7,7 @@
 
 #include "../assets/ai_audio_generator.h"
 #include "../assets/ai_image_generator.h"
+#include "../common/ai_settings.h"
 #include "../common/ai_log.h"
 #include "ai_model_selector.h"
 #include "../providers/ai_provider_catalog.h"
@@ -169,6 +170,19 @@ void AISettingsDialog::_build_model_tab(VBoxContainer *p_parent) {
 	max_tokens_row->add_child(max_tokens_spin);
 	label_max_tokens = _add_row(p_parent, max_tokens_row);
 
+	// Network behaviour: a slow or flaky endpoint is the usual reason a request
+	// comes back empty, so both knobs sit next to the model they apply to.
+	request_timeout_spin = _make_spin_box(10, 600, 10, DEFAULT_REQUEST_TIMEOUT_SEC);
+	request_timeout_spin->set_name("RequestTimeoutSpin");
+	request_timeout_spin->set_suffix(" s");
+	request_timeout_spin->set_h_size_flags(Control::SIZE_EXPAND_FILL);
+	label_request_timeout = _add_row(p_parent, request_timeout_spin);
+
+	request_retries_spin = _make_spin_box(0, 5, 1, DEFAULT_REQUEST_RETRIES);
+	request_retries_spin->set_name("RequestRetriesSpin");
+	request_retries_spin->set_h_size_flags(Control::SIZE_EXPAND_FILL);
+	label_request_retries = _add_row(p_parent, request_retries_spin);
+
 	thinking_option = memnew(OptionButton);
 	thinking_option->set_name("ThinkingOption");
 	thinking_option->connect("item_selected", callable_mp(this, &AISettingsDialog::_on_thinking_selected));
@@ -317,6 +331,8 @@ void AISettingsDialog::_update_ui_texts() {
 	model_selector->set_list_tooltip(AI_L("Pick from the models known for this provider. Any other name can be typed in the field.", "从该服务商的已知模型中选择；其他模型名可直接在输入框填写。"));
 	label_endpoint->set_text(TR(STR_SETTINGS_ENDPOINT));
 	label_max_tokens->set_text(TR(STR_SETTINGS_MAX_TOKENS));
+	label_request_timeout->set_text(AI_L("Request timeout:", "请求超时："));
+	label_request_retries->set_text(AI_L("Retries after a failure:", "失败后重试次数："));
 	label_thinking->set_text(AI_L("Thinking:", "思考强度："));
 	custom_max_tokens_check->set_text(AI_L("Custom", "自定义"));
 	custom_max_tokens_check->set_tooltip_text(AI_L("Off: the selected model's recommended value is used, and follows the model when it changes.", "关闭时使用所选模型的推荐值，换模型时跟着变。"));
