@@ -4,6 +4,13 @@
 #include "core/variant/dictionary.h"
 #include "core/variant/variant.h"
 
+// How long a chat request may wait for a server that stays silent before it is
+// abandoned, in seconds ("ai_assistant/request_timeout_sec").
+static const int DEFAULT_REQUEST_TIMEOUT_SEC = 180;
+// How many times a request that failed before producing any output is started
+// again ("ai_assistant/request_retries").
+static const int DEFAULT_REQUEST_RETRIES = 1;
+
 // The assistant's settings. Every "ai_assistant/*" value is read and written
 // through here and nowhere else, so the rest of the module does not know that
 // they live in the editor settings — and can be given other values in a test.
