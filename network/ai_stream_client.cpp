@@ -1,48 +1,21 @@
 #include "ai_stream_client.h"
 
-#include "../common/ai_log.h"
 #include "ai_network_thread.h"
+
+#include "../common/ai_log.h"
+#include "../common/ai_settings.h"
 
 #include "core/io/http_client.h"
 #include "core/os/os.h"
 
-static const uint64_t HEADER_TIMEOUT_MS = 180000;
-// A stream that stops sending without closing would otherwise hang until Stop.
-static const uint64_t IDLE_TIMEOUT_MS = 180000;
+// Used when the request does not carry its own values (Settings can raise them
+// for a slow endpoint).
+static const uint64_t DEFAULT_REQUEST_TIMEOUT_MS = 180000;
+// Pause before the next try; grows with the try number.
+static const uint64_t RETRY_DELAY_MS = 1500;
 static const uint64_t ERROR_BODY_TIMEOUT_MS = 15000;
 static const int POLL_INTERVAL_USEC = 10000;
 static const int CONNECT_INTERVAL_USEC = 50000;
-// The wait between attempts does not see Stop: a server that asks for a longer
-// one gets its error shown at once instead.
-static const double MAX_RETRY_AFTER_SEC = 10.0;
-
-// One request's way to the server, tried again by AIRetry until the response
-// headers are in. Worker only.
-struct AIStreamClient::Connection {
-	AIStreamClient *owner = nullptr;
-	String host;
-	String path;
-	int port = 80;
-	bool use_tls = false;
-	int attempts = 0;
-	Ref<HTTPClient> client; // After a successful attempt: at the response body.
-	Outcome outcome = OUTCOME_ERROR; // How a failed attempt ends the request.
-	String error;
-};
-
-// Seconds from a Retry-After header in delta-seconds form; -1 for none (or an
-// HTTP date, which then gets the usual backoff).
-static double _retry_after_seconds(const Ref<HTTPClient> &p_client) {
-	List<String> headers;
-	p_client->get_response_headers(&headers);
-	for (const String &header : headers) {
-		if (header.to_lower().begins_with("retry-after:")) {
-			const String value = header.substr(12).strip_edges();
-			return value.is_valid_float() ? MAX(value.to_float(), 0.0) : -1.0;
-		}
-	}
-	return -1.0;
-}
 
 bool AIStreamClient::start(const Request &p_request) {
 	if (busy) {
@@ -134,64 +107,124 @@ void AIStreamClient::_push_pieces(const Vector<AIStreamPiece> &p_pieces) {
 	}
 }
 
-AIRetry::Attempt AIStreamClient::_connect_attempt(void *p_userdata) {
-	Connection *connection = static_cast<Connection *>(p_userdata);
-	return connection->owner->_connect(*connection);
+void AIStreamClient::_run() {
+	// A request that fails without saying anything (server unreachable, 5xx,
+	// dropped before the first token) is started again; one that already
+	// streamed text is not, or the reply would contain itself twice.
+	const int max_tries = CLAMP(request.retries, 0, 10) + 1;
+	String error;
+	for (int attempt = 1; attempt <= max_tries; attempt++) {
+		if (attempt > 1) {
+			_reset_attempt_state();
+			// Let the worker honour Stop while it waits.
+			uint64_t waited = 0;
+			const uint64_t delay = RETRY_DELAY_MS * (uint64_t)(attempt - 1);
+			while (waited < delay) {
+				if (_should_stop()) {
+					_finish(OUTCOME_STOPPED);
+					return;
+				}
+				OS::get_singleton()->delay_usec(100000);
+				waited += 100;
+			}
+			if (_should_stop()) {
+				_finish(OUTCOME_STOPPED);
+				return;
+			}
+		}
+		bool had_output = false;
+		error = String();
+		const Outcome outcome = _attempt(had_output, error);
+		if (outcome != OUTCOME_ERROR || had_output || attempt >= max_tries) {
+			_finish(outcome, error);
+			return;
+		}
+		AI_WARN(vformat("Chat request failed (try %d/%d): %s — retrying.", attempt, max_tries, error));
+	}
 }
 
-AIRetry::Attempt AIStreamClient::_connect(Connection &r_connection) {
-	AIRetry::Attempt attempt;
-	r_connection.attempts++;
-	if (r_connection.attempts > 1) {
-		AI_LOG("Retrying the request (attempt " + itos(r_connection.attempts) + ") after: " + r_connection.error.left(200));
+void AIStreamClient::_reset_attempt_state() {
+	tool_calls.clear();
+	thinking_signatures.clear();
+	thinking_redacted = false;
+	MutexLock lock(mutex);
+	result.content = String();
+	result.thinking = String();
+	result.response_code = 0;
+	result.truncated = false;
+	result.blocked = false;
+	result.tool_calls.clear();
+	queue.clear();
+}
+
+AIStreamClient::Outcome AIStreamClient::_attempt(bool &r_had_output, String &r_error) {
+	const uint64_t timeout_ms = request.timeout_ms > 0 ? request.timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
+
+	String url = request.url;
+	bool use_tls = false;
+	int port = 80;
+	if (url.begins_with("https://")) {
+		use_tls = true;
+		port = 443;
+		url = url.substr(8);
+	} else if (url.begins_with("http://")) {
+		url = url.substr(7);
 	}
-	r_connection.outcome = OUTCOME_ERROR;
-	r_connection.error = String();
-	r_connection.client.unref();
-	if (_should_stop()) { // Stop during the wait before this attempt.
-		r_connection.outcome = OUTCOME_STOPPED;
-		return attempt;
+
+	String host = url;
+	String path = "/";
+	const int slash_pos = url.find("/");
+	if (slash_pos >= 0) {
+		host = url.substr(0, slash_pos);
+		path = url.substr(slash_pos);
+	}
+	const int colon_pos = host.find(":");
+	if (colon_pos >= 0) {
+		port = host.substr(colon_pos + 1).to_int();
+		host = host.substr(0, colon_pos);
 	}
 
 	Ref<HTTPClient> client = Ref<HTTPClient>(HTTPClient::create());
 	if (client.is_null()) {
-		r_connection.error = "Failed to create HTTPClient.";
-		return attempt;
+		r_error = "Failed to create HTTPClient.";
+		return OUTCOME_ERROR;
 	}
-	r_connection.client = client;
 
 	if (request.proxy.is_set()) {
 		client->set_http_proxy(request.proxy.host, request.proxy.port);
 		client->set_https_proxy(request.proxy.host, request.proxy.port);
 	}
 	Ref<TLSOptions> tls_opts;
-	if (r_connection.use_tls) {
+	if (use_tls) {
 		tls_opts = TLSOptions::client();
 	}
-	if (client->connect_to_host(r_connection.host, r_connection.port, tls_opts) != OK) {
-		r_connection.error = "Failed to connect to " + r_connection.host;
-		return attempt;
+	if (client->connect_to_host(host, port, tls_opts) != OK) {
+		r_error = "Failed to connect to " + host;
+		return OUTCOME_ERROR;
 	}
 
+	const uint64_t connect_started_ms = OS::get_singleton()->get_ticks_msec();
 	while (client->get_status() == HTTPClient::STATUS_CONNECTING || client->get_status() == HTTPClient::STATUS_RESOLVING) {
 		if (_should_stop()) {
-			r_connection.outcome = OUTCOME_STOPPED;
-			return attempt;
+			return OUTCOME_STOPPED;
+		}
+		// The same budget covers a server that is slow to accept the connection.
+		if (OS::get_singleton()->get_ticks_msec() - connect_started_ms > timeout_ms) {
+			r_error = "Timed out connecting to " + host + ".";
+			return OUTCOME_ERROR;
 		}
 		client->poll();
 		OS::get_singleton()->delay_usec(CONNECT_INTERVAL_USEC);
 	}
 	if (client->get_status() != HTTPClient::STATUS_CONNECTED) {
-		// Not tried again: a host that cannot be reached at all rarely can a
-		// second later, and each attempt may wait out the whole connect timeout.
-		r_connection.error = "Connection failed" + (request.proxy.is_set() ? " (through the proxy " + request.proxy.to_text() + ")" : String()) + ". Status: " + itos((int)client->get_status());
-		return attempt;
+		r_error = "Connection failed" + (request.proxy.is_set() ? " (through the proxy " + request.proxy.to_text() + ")" : String()) + ". Status: " + itos((int)client->get_status());
+		return OUTCOME_ERROR;
 	}
 
 	const CharString body_utf8 = request.body.utf8();
-	if (client->request(HTTPClient::METHOD_POST, r_connection.path, request.headers, (const uint8_t *)body_utf8.get_data(), body_utf8.length()) != OK) {
-		r_connection.error = "Failed to send HTTP request.";
-		return attempt;
+	if (client->request(HTTPClient::METHOD_POST, path, request.headers, (const uint8_t *)body_utf8.get_data(), body_utf8.length()) != OK) {
+		r_error = "Failed to send HTTP request.";
+		return OUTCOME_ERROR;
 	}
 
 	// Waiting for response headers: honour Stop, and give up on a server that
@@ -199,22 +232,19 @@ AIRetry::Attempt AIStreamClient::_connect(Connection &r_connection) {
 	const uint64_t request_started_ms = OS::get_singleton()->get_ticks_msec();
 	while (client->get_status() == HTTPClient::STATUS_REQUESTING) {
 		if (_should_stop()) {
-			r_connection.outcome = OUTCOME_STOPPED;
-			return attempt;
+			return OUTCOME_STOPPED;
 		}
-		if (OS::get_singleton()->get_ticks_msec() - request_started_ms > HEADER_TIMEOUT_MS) {
-			r_connection.error = "Timed out waiting for the server to respond.";
-			return attempt;
+		if (OS::get_singleton()->get_ticks_msec() - request_started_ms > timeout_ms) {
+			r_error = "Timed out waiting for the server to respond.";
+			return OUTCOME_ERROR;
 		}
 		client->poll();
 		OS::get_singleton()->delay_usec(CONNECT_INTERVAL_USEC);
 	}
 
 	if (!client->has_response()) {
-		// The connection dropped before the answer: nothing of the reply is lost.
-		r_connection.error = "No response from server.";
-		attempt.retryable = true;
-		return attempt;
+		r_error = "No response from server.";
+		return OUTCOME_ERROR;
 	}
 
 	const int response_code = client->get_response_code();
@@ -228,8 +258,7 @@ AIRetry::Attempt AIStreamClient::_connect(Connection &r_connection) {
 		const uint64_t error_body_started_ms = OS::get_singleton()->get_ticks_msec();
 		while (client->get_status() == HTTPClient::STATUS_BODY) {
 			if (_should_stop()) {
-				r_connection.outcome = OUTCOME_STOPPED;
-				return attempt;
+				return OUTCOME_STOPPED;
 			}
 			if (OS::get_singleton()->get_ticks_msec() - error_body_started_ms > ERROR_BODY_TIMEOUT_MS) {
 				break; // The status code alone will have to do.
@@ -242,50 +271,9 @@ AIRetry::Attempt AIStreamClient::_connect(Connection &r_connection) {
 			OS::get_singleton()->delay_usec(POLL_INTERVAL_USEC);
 		}
 		const String error_body = String::utf8((const char *)error_bytes.ptr(), error_bytes.size());
-		r_connection.error = "API Error (HTTP " + itos(response_code) + "): " + error_body.left(500);
-		// Whether the code is worth another try (429, 5xx, 529) is llm-retry's call.
-		attempt.http_code = response_code;
-		attempt.retry_after_seconds = _retry_after_seconds(client);
-		attempt.retryable = attempt.retry_after_seconds <= MAX_RETRY_AFTER_SEC;
-		return attempt;
+		r_error = "API Error (HTTP " + itos(response_code) + "): " + error_body.left(500);
+		return OUTCOME_ERROR;
 	}
-
-	attempt.ok = true;
-	return attempt;
-}
-
-void AIStreamClient::_run() {
-	Connection connection;
-	connection.owner = this;
-	String url = request.url;
-	if (url.begins_with("https://")) {
-		connection.use_tls = true;
-		connection.port = 443;
-		url = url.substr(8);
-	} else if (url.begins_with("http://")) {
-		url = url.substr(7);
-	}
-
-	connection.host = url;
-	connection.path = "/";
-	const int slash_pos = url.find("/");
-	if (slash_pos >= 0) {
-		connection.host = url.substr(0, slash_pos);
-		connection.path = url.substr(slash_pos);
-	}
-	const int colon_pos = connection.host.find(":");
-	if (colon_pos >= 0) {
-		connection.port = connection.host.substr(colon_pos + 1).to_int();
-		connection.host = connection.host.substr(0, colon_pos);
-	}
-
-	// Only this part is tried again: once the body is read, deltas have been
-	// shown, and a second attempt would repeat them.
-	if (!AIRetry::run(_connect_attempt, &connection).ok) {
-		_finish(connection.outcome, connection.error);
-		return;
-	}
-	Ref<HTTPClient> client = connection.client;
 
 	AISSEDecoder decoder;
 	AIThinkTagSplitter splitter;
@@ -346,6 +334,9 @@ void AIStreamClient::_run() {
 				}
 			}
 		}
+		if (!pieces.is_empty()) {
+			r_had_output = true; // Half a reply is never thrown away for a retry.
+		}
 		_push_pieces(pieces);
 	};
 
@@ -365,7 +356,7 @@ void AIStreamClient::_run() {
 			Vector<String> payloads;
 			decoder.push_bytes(chunk.ptr(), chunk.size(), payloads);
 			handle_payloads(payloads);
-		} else if (OS::get_singleton()->get_ticks_msec() - last_data_ms > IDLE_TIMEOUT_MS) {
+		} else if (OS::get_singleton()->get_ticks_msec() - last_data_ms > timeout_ms) {
 			stalled = true;
 			break;
 		}
@@ -386,28 +377,30 @@ void AIStreamClient::_run() {
 	{
 		Vector<AIStreamPiece> tail;
 		splitter.flush(tail);
+		if (!tail.is_empty()) {
+			r_had_output = true;
+		}
 		_push_pieces(tail);
 	}
 	if (stalled) {
-		_finish(OUTCOME_ERROR, "The server stopped sending data before the response finished.");
-		return;
+		r_error = "The server stopped sending data before the response finished.";
+		return OUTCOME_ERROR;
 	}
 	if (!stream_error.is_empty() && !stopped) {
 		// What arrived before it is a fragment, not a reply.
-		_finish(OUTCOME_ERROR, "API Error: " + stream_error.left(500));
-		return;
+		r_error = "API Error: " + stream_error.left(500);
+		return OUTCOME_ERROR;
 	}
 
 	if (stopped) {
-		_finish(OUTCOME_STOPPED);
-		return;
+		return OUTCOME_STOPPED;
 	}
 	// A dropped connection is not a finished response: the text so far is
 	// truncated and its last code block must not be executed.
 	const HTTPClient::Status end_status = client->get_status();
 	if (!done && (end_status == HTTPClient::STATUS_CONNECTION_ERROR || end_status == HTTPClient::STATUS_TLS_HANDSHAKE_ERROR)) {
-		_finish(OUTCOME_ERROR, "Connection lost before the response finished.");
-		return;
+		r_error = "Connection lost before the response finished.";
+		return OUTCOME_ERROR;
 	}
-	_finish(OUTCOME_COMPLETED);
+	return OUTCOME_COMPLETED;
 }
